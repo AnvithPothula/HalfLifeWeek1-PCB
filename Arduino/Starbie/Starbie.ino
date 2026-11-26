@@ -21,16 +21,24 @@
 #include <math.h>
 #include <Starbie_Gestures_inferencing.h>
 
+// The model reads a window of motion samples. Each sample has
+// EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME values (3 = accelerometer only,
+// 6 = accelerometer + gyro), taken every EI_CLASSIFIER_INTERVAL_MS.
+static_assert(EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME == 3 || EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME == 6,
+              "The gesture model must use 3 (accel) or 6 (accel + gyro) values per sample.");
+static_assert(EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE % EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME == 0,
+              "The model window must hold a whole number of samples.");
 float featureBuffer[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE];
 size_t featureIndex = 0;
+bool gestureSamplingActive = false;
 
 // =========================== BEGINNER SETTINGS ===========================
 // Everything most builders will want to customize is in this one section.
 
 // --- Your board's pins ----------------------------------------------------
 // These are ESP32-C3 GPIO numbers, with the XIAO pin labels beside them.
-const int I2C_SDA_PIN = 6;       // XIAO D4: OLED + MPU6050 SDA
-const int I2C_SCL_PIN = 7;       // XIAO D5: OLED + MPU6050 SCL
+const int I2C_SDA_PIN = 7;       // XIAO D5: OLED + MPU6050 SDA
+const int I2C_SCL_PIN = 6;       // XIAO D4: OLED + MPU6050 SCL
 const int DHT_PIN = 3;           // XIAO D1: DHT11 data
 const int BUTTON_ONE_PIN = 4;    // XIAO D2: opens/confirms the radial menu
 const int BUTTON_TWO_PIN = 5;    // XIAO D3: shows/hides stats
@@ -375,71 +383,168 @@ void updateMenuBall() {
   }
 }
 
-void checkForGesture() {
-  if (!mpuFound || currentView != PET_VIEW) {
+// The MPU6050 stores gesture samples in its own FIFO buffer at exactly the
+// model's sample rate. This keeps the timing right even though drawing the
+// OLED makes each loop() much slower than one sample.
+const uint8_t MPU_REG_SMPLRT_DIV = 0x19;
+const uint8_t MPU_REG_FIFO_EN = 0x23;
+const uint8_t MPU_REG_USER_CTRL = 0x6A;
+const uint8_t MPU_REG_FIFO_COUNT_H = 0x72;
+const uint8_t MPU_REG_FIFO_R_W = 0x74;
+const uint8_t MPU_FIFO_ACCEL_ONLY = 0x08;       // ACCEL_FIFO_EN
+const uint8_t MPU_FIFO_ACCEL_AND_GYRO = 0x78;   // XG, YG, ZG and ACCEL_FIFO_EN
+const uint8_t MPU_USER_CTRL_FIFO_RESET = 0x04;
+const uint8_t MPU_USER_CTRL_FIFO_ENABLE = 0x40;
+const uint16_t MPU_FIFO_SIZE = 1024;
+const size_t GESTURE_VALUES_PER_SAMPLE = EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME;
+const size_t GESTURE_BYTES_PER_SAMPLE = GESTURE_VALUES_PER_SAMPLE * 2;
+const float ACCEL_LSB_PER_G = 4096.0f;   // matches MPU6050_RANGE_8_G
+const float GYRO_LSB_PER_DPS = 65.5f;    // matches MPU6050_RANGE_500_DEG
+
+void writeMpuRegister(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(MPU6050_ADDRESS);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
+
+// Reads byteCount bytes starting at reg. Returns false if the read failed.
+bool readMpuBytes(uint8_t reg, uint8_t *buffer, size_t byteCount) {
+  Wire.beginTransmission(MPU6050_ADDRESS);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
+  const size_t received =
+      Wire.requestFrom(static_cast<uint16_t>(MPU6050_ADDRESS), byteCount, true);
+  if (received != byteCount) {
+    return false;
+  }
+  for (size_t i = 0; i < byteCount; i++) {
+    buffer[i] = Wire.read();
+  }
+  return true;
+}
+
+void resetGestureFifo() {
+  writeMpuRegister(MPU_REG_USER_CTRL, MPU_USER_CTRL_FIFO_RESET);
+  writeMpuRegister(MPU_REG_USER_CTRL, MPU_USER_CTRL_FIFO_ENABLE);
+  featureIndex = 0;
+}
+
+// Call once after the MPU6050 ranges and filter are set.
+void startGestureSampling() {
+  // With the low-pass filter on, the MPU6050 samples at 1000 Hz / (1 + divider).
+  const int divider =
+      constrain(static_cast<int>(EI_CLASSIFIER_INTERVAL_MS + 0.5f) - 1, 0, 255);
+  writeMpuRegister(MPU_REG_SMPLRT_DIV, static_cast<uint8_t>(divider));
+  writeMpuRegister(MPU_REG_FIFO_EN, GESTURE_VALUES_PER_SAMPLE == 6
+                                        ? MPU_FIFO_ACCEL_AND_GYRO
+                                        : MPU_FIFO_ACCEL_ONLY);
+  resetGestureFifo();
+}
+
+void classifyGesture() {
+  signal_t signal;
+  numpy::signal_from_buffer(featureBuffer, EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE, &signal);
+
+  ei_impulse_result_t result = {0};
+  if (run_classifier(&signal, &result, false) != EI_IMPULSE_OK) {
+    Serial.println("Gesture model failed to run.");
     return;
   }
 
-  // 1. Add the latest MPU readings to the neural network buffer
-  featureBuffer[featureIndex++] = accelerationX;
-  featureBuffer[featureIndex++] = accelerationY;
-  featureBuffer[featureIndex++] = accelerationZ;
+  // Find the gesture with the highest confidence.
+  int bestMatch = -1;
+  float highestConfidence = 0.0f;
+  for (uint16_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
+    if (result.classification[i].value > highestConfidence) {
+      highestConfidence = result.classification[i].value;
+      bestMatch = i;
+    }
+  }
 
-  // 2. When we have 2 full seconds of data, run the prediction
-  if (featureIndex >= EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE) {
-    featureIndex = 0; // Reset buffer for the next 2-second window
-    
-    signal_t signal;
-    numpy::signal_from_buffer(featureBuffer, EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE, &signal);
-    
-    ei_impulse_result_t result = {0};
-    run_classifier(&signal, &result, false);
+  // Trigger the custom Starbie reactions if the model is over 80% confident.
+  if (highestConfidence > 0.80f && bestMatch != -1) {
+    const char *predictedGesture = result.classification[bestMatch].label;
+    const uint32_t now = millis();
 
-    // 3. Find the gesture with the highest confidence
-    int bestMatch = -1;
-    float highestConfidence = 0.0;
-    for (uint16_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
-      if (result.classification[i].value > highestConfidence) {
-        highestConfidence = result.classification[i].value;
-        bestMatch = i;
-      }
+    if (strcmp(predictedGesture, "nap") == 0) {
+      nappingPetX = petWalkingX(now);
+      nappingUntil = now + NAP_DURATION_MS;
+      changePet(0, 10, 0);
+    } else if (strcmp(predictedGesture, "play") == 0) {
+      nappingUntil = 0;
+      playRunStartedAt = now;
+      heartAnimationEndsAt = now + playRunDuration();
+      changePet(10, -5, -5);
+    } else if (strcmp(predictedGesture, "feed") == 0) {
+      nappingUntil = 0;
+      petJumpStartedAt = now;
+      changePet(5, 0, 15);
+    } else if (strcmp(predictedGesture, "pet") == 0) {
+      nappingUntil = 0;
+      petJumpStartedAt = now;
+      heartAnimationEndsAt = now + HEARTS_DURATION_MS;
+      changePet(10, 0, 0);
     }
 
-    // 4. Trigger the custom Starbie reactions if the model is over 80% confident
-    if (highestConfidence > 0.80f && bestMatch != -1) {
-      const char* predictedGesture = result.classification[bestMatch].label;
-      const uint32_t now = millis();
+    savePet();
+  }
+}
 
-      if (strcmp(predictedGesture, "nap") == 0) {
-        nappingPetX = petWalkingX(now);
-        nappingUntil = now + NAP_DURATION_MS;
-        changePet(0, 10, 0); 
-      } 
-      else if (strcmp(predictedGesture, "play") == 0) {
-        nappingUntil = 0;
-        playRunStartedAt = now;
-        heartAnimationEndsAt = now + playRunDuration();
-        changePet(10, -5, -5);
-      } 
-      else if (strcmp(predictedGesture, "feed") == 0) {
-        nappingUntil = 0;
-        petJumpStartedAt = now;
-        changePet(5, 0, 15);
-      } 
-      else if (strcmp(predictedGesture, "pet") == 0) {
-        nappingUntil = 0;
-        petJumpStartedAt = now;
-        heartAnimationEndsAt = now + HEARTS_DURATION_MS;
-        changePet(10, 0, 0);
-      }
-      
-      savePet();
+void checkForGesture() {
+  if (!mpuFound || currentView != PET_VIEW) {
+    gestureSamplingActive = false;
+    return;
+  }
+
+  // Coming back from the menu or stats screen: drop the old samples.
+  if (!gestureSamplingActive) {
+    resetGestureFifo();
+    gestureSamplingActive = true;
+    return;
+  }
+
+  uint8_t countBytes[2];
+  if (!readMpuBytes(MPU_REG_FIFO_COUNT_H, countBytes, 2)) {
+    return;
+  }
+  uint16_t fifoCount = (static_cast<uint16_t>(countBytes[0]) << 8) | countBytes[1];
+
+  // A full FIFO has lost samples and may be out of step, so start over.
+  if (fifoCount >= MPU_FIFO_SIZE) {
+    resetGestureFifo();
+    return;
+  }
+
+  while (fifoCount >= GESTURE_BYTES_PER_SAMPLE) {
+    uint8_t raw[12];
+    if (!readMpuBytes(MPU_REG_FIFO_R_W, raw, GESTURE_BYTES_PER_SAMPLE)) {
+      resetGestureFifo();
+      return;
+    }
+    fifoCount -= GESTURE_BYTES_PER_SAMPLE;
+
+    // FIFO order: accel X, Y, Z, then gyro X, Y, Z. Each value is 2 bytes, high byte first.
+    for (size_t i = 0; i < GESTURE_VALUES_PER_SAMPLE; i++) {
+      const int16_t rawValue =
+          static_cast<int16_t>((static_cast<uint16_t>(raw[i * 2]) << 8) | raw[i * 2 + 1]);
+      featureBuffer[featureIndex++] =
+          i < 3 ? rawValue / ACCEL_LSB_PER_G * STANDARD_GRAVITY      // m/s^2
+                : rawValue / GYRO_LSB_PER_DPS * DEG_TO_RAD;          // rad/s
+    }
+
+    if (featureIndex >= EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE) {
+      featureIndex = 0;
+      classifyGesture();
     }
   }
 }
 
 void openMenu() {
   currentView = MENU_VIEW;
+  gestureSamplingActive = false;
   selectedMenuItem = -1;
   menuBallX = MENU_CENTER_X;
   menuBallY = MENU_CENTER_Y;
@@ -684,6 +789,7 @@ void setup() {
     mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
     mpu.setGyroRange(MPU6050_RANGE_500_DEG);
     mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+    startGestureSampling();
   } else {
     Serial.println("MPU6050 not found. The menu will not move until it is connected.");
   }
