@@ -11,6 +11,9 @@ This was my final schematic:
 This was the final PCB design:
 ![PCB](Pictures/PCB.png)
 
+Final assembled Starbie:
+![Final Starbie](Pictures/final-starbie.jpg)
+
 This is the accuracy of the model I trained to recognize gestures:
 ![Model accuracy](Pictures/Model%20accuracy.png)
 ![Model accuracy 2](Pictures/Model%20accuracy%202.png)

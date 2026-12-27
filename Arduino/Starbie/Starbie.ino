@@ -7,7 +7,6 @@
   Install these libraries with Sketch > Include Library > Manage Libraries:
     - Adafruit GFX Library
     - Adafruit SSD1306
-    - Adafruit MPU6050
     - DHT sensor library
   Arduino IDE will offer to install their dependencies too. Click Install All.
 */
@@ -15,7 +14,6 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <Adafruit_MPU6050.h>
 #include <DHT.h>
 #include <Preferences.h>
 #include <math.h>
@@ -181,7 +179,6 @@ const uint16_t SHAKE_COOLDOWN_MS = 650;
 const float STANDARD_GRAVITY = 9.80665f;
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
-Adafruit_MPU6050 mpu;
 DHT dht(DHT_PIN, DHT11);
 Preferences preferences;
 
@@ -285,21 +282,6 @@ bool wasPressed(ButtonState &button) {
   return false;
 }
 
-void updateMpu() {
-  if (!mpuFound || millis() - lastMpuReadAt < MPU_READ_INTERVAL_MS) {
-    return;
-  }
-  lastMpuReadAt = millis();
-
-  sensors_event_t acceleration;
-  sensors_event_t gyro;
-  sensors_event_t sensorTemperature;
-  mpu.getEvent(&acceleration, &gyro, &sensorTemperature);
-  accelerationX = acceleration.acceleration.x;
-  accelerationY = acceleration.acceleration.y;
-  accelerationZ = acceleration.acceleration.z;
-}
-
 void updateDht() {
   if (!dhtFound || millis() - lastDhtReadAt < DHT_READ_INTERVAL_MS) {
     return;
@@ -387,6 +369,15 @@ void updateMenuBall() {
 // model's sample rate. This keeps the timing right even though drawing the
 // OLED makes each loop() much slower than one sample.
 const uint8_t MPU_REG_SMPLRT_DIV = 0x19;
+const uint8_t MPU_REG_CONFIG = 0x1A;
+const uint8_t MPU_REG_GYRO_CONFIG = 0x1B;
+const uint8_t MPU_REG_ACCEL_CONFIG = 0x1C;
+const uint8_t MPU_REG_ACCEL_CONFIG_2 = 0x1D;    // only on MPU6500-type chips
+const uint8_t MPU_REG_ACCEL_DATA = 0x3B;
+const uint8_t MPU_REG_POWER = 0x6B;
+const uint8_t MPU_REG_WHO_AM_I = 0x75;
+const uint8_t MPU6050_ID = 0x68;
+const uint8_t MPU_FILTER_21_HZ = 0x04;
 const uint8_t MPU_REG_FIFO_EN = 0x23;
 const uint8_t MPU_REG_USER_CTRL = 0x6A;
 const uint8_t MPU_REG_FIFO_COUNT_H = 0x72;
@@ -395,11 +386,19 @@ const uint8_t MPU_FIFO_ACCEL_ONLY = 0x08;       // ACCEL_FIFO_EN
 const uint8_t MPU_FIFO_ACCEL_AND_GYRO = 0x78;   // XG, YG, ZG and ACCEL_FIFO_EN
 const uint8_t MPU_USER_CTRL_FIFO_RESET = 0x04;
 const uint8_t MPU_USER_CTRL_FIFO_ENABLE = 0x40;
-const uint16_t MPU_FIFO_SIZE = 1024;
+const uint16_t MPU_FIFO_SIZE = 512;    // MPU6500-type chips have 512 bytes, the MPU6050 has 1024
 const size_t GESTURE_VALUES_PER_SAMPLE = EI_CLASSIFIER_RAW_SAMPLES_PER_FRAME;
 const size_t GESTURE_BYTES_PER_SAMPLE = GESTURE_VALUES_PER_SAMPLE * 2;
-const float ACCEL_LSB_PER_G = 4096.0f;   // matches MPU6050_RANGE_8_G
-const float GYRO_LSB_PER_DPS = 65.5f;    // matches MPU6050_RANGE_500_DEG
+const float ACCEL_LSB_PER_G = 4096.0f;   // for the +/-8 g range
+const float GYRO_LSB_PER_DPS = 65.5f;    // for the +/-500 degrees per second range
+
+// The phone that recorded the gesture training data reports acceleration with the
+// opposite sign from the MPU6050, so it is flipped before it goes to the model.
+const float GESTURE_ACCEL_SIGN = -1.0f;
+
+// The model mistakes a board lying still for "pet", so windows with less movement
+// than this (in m/s^2) are skipped. Real gestures in the training data are above 0.8.
+const float MIN_GESTURE_MOVEMENT = 0.6f;
 
 void writeMpuRegister(uint8_t reg, uint8_t value) {
   Wire.beginTransmission(MPU6050_ADDRESS);
@@ -426,6 +425,53 @@ bool readMpuBytes(uint8_t reg, uint8_t *buffer, size_t byteCount) {
   return true;
 }
 
+// Many GY-521 modules carry an MPU6500-type chip with a different ID, which the
+// Adafruit MPU6050 library refuses. The registers used here work on both.
+bool startMpu() {
+  uint8_t id = 0;
+  if (!readMpuBytes(MPU_REG_WHO_AM_I, &id, 1) || id == 0x00 || id == 0xFF) {
+    return false;
+  }
+  Serial.print("Motion sensor ID: 0x");
+  Serial.println(id, HEX);
+
+  writeMpuRegister(MPU_REG_POWER, 0x80);  // reset
+  delay(100);
+  writeMpuRegister(MPU_REG_POWER, 0x01);  // wake up
+  delay(100);
+  writeMpuRegister(MPU_REG_CONFIG, MPU_FILTER_21_HZ);
+  writeMpuRegister(MPU_REG_GYRO_CONFIG, 0x08);   // +/-500 degrees per second
+  writeMpuRegister(MPU_REG_ACCEL_CONFIG, 0x10);  // +/-8 g
+  if (id != MPU6050_ID) {
+    writeMpuRegister(MPU_REG_ACCEL_CONFIG_2, MPU_FILTER_21_HZ);
+  }
+
+  // Read one setting back to make sure the sensor kept it.
+  uint8_t accelConfig = 0;
+  return readMpuBytes(MPU_REG_ACCEL_CONFIG, &accelConfig, 1) && accelConfig == 0x10;
+}
+
+void updateMpu() {
+  if (!mpuFound || millis() - lastMpuReadAt < MPU_READ_INTERVAL_MS) {
+    return;
+  }
+  lastMpuReadAt = millis();
+
+  uint8_t raw[6];
+  if (!readMpuBytes(MPU_REG_ACCEL_DATA, raw, 6)) {
+    return;
+  }
+  float values[3];
+  for (int i = 0; i < 3; i++) {
+    const int16_t rawValue =
+        static_cast<int16_t>((static_cast<uint16_t>(raw[i * 2]) << 8) | raw[i * 2 + 1]);
+    values[i] = rawValue / ACCEL_LSB_PER_G * STANDARD_GRAVITY;
+  }
+  accelerationX = values[0];
+  accelerationY = values[1];
+  accelerationZ = values[2];
+}
+
 void resetGestureFifo() {
   writeMpuRegister(MPU_REG_USER_CTRL, MPU_USER_CTRL_FIFO_RESET);
   writeMpuRegister(MPU_REG_USER_CTRL, MPU_USER_CTRL_FIFO_ENABLE);
@@ -444,7 +490,30 @@ void startGestureSampling() {
   resetGestureFifo();
 }
 
+// Returns the biggest distance from the average on any acceleration axis.
+float gestureMovement() {
+  const size_t sampleCount = EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE / GESTURE_VALUES_PER_SAMPLE;
+  float biggest = 0.0f;
+  for (size_t axis = 0; axis < 3; axis++) {
+    float total = 0.0f;
+    for (size_t i = 0; i < sampleCount; i++) {
+      total += featureBuffer[i * GESTURE_VALUES_PER_SAMPLE + axis];
+    }
+    const float average = total / sampleCount;
+    for (size_t i = 0; i < sampleCount; i++) {
+      biggest = fmaxf(biggest, fabsf(featureBuffer[i * GESTURE_VALUES_PER_SAMPLE + axis] - average));
+    }
+  }
+  return biggest;
+}
+
 void classifyGesture() {
+  const float movement = gestureMovement();
+  if (movement < MIN_GESTURE_MOVEMENT) {
+    Serial.println("still");
+    return;
+  }
+
   signal_t signal;
   numpy::signal_from_buffer(featureBuffer, EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE, &signal);
 
@@ -462,6 +531,15 @@ void classifyGesture() {
       highestConfidence = result.classification[i].value;
       bestMatch = i;
     }
+  }
+
+  if (bestMatch != -1) {
+    Serial.print(highestConfidence > 0.80f ? "GESTURE: " : "not sure, maybe: ");
+    Serial.print(result.classification[bestMatch].label);
+    Serial.print(" ");
+    Serial.print(static_cast<int>(highestConfidence * 100.0f));
+    Serial.print("%  movement ");
+    Serial.println(movement, 1);
   }
 
   // Trigger the custom Starbie reactions if the model is over 80% confident.
@@ -531,7 +609,7 @@ void checkForGesture() {
       const int16_t rawValue =
           static_cast<int16_t>((static_cast<uint16_t>(raw[i * 2]) << 8) | raw[i * 2 + 1]);
       featureBuffer[featureIndex++] =
-          i < 3 ? rawValue / ACCEL_LSB_PER_G * STANDARD_GRAVITY      // m/s^2
+          i < 3 ? GESTURE_ACCEL_SIGN * rawValue / ACCEL_LSB_PER_G * STANDARD_GRAVITY  // m/s^2
                 : rawValue / GYRO_LSB_PER_DPS * DEG_TO_RAD;          // rad/s
     }
 
@@ -784,11 +862,8 @@ void setup() {
     }
   }
 
-  mpuFound = mpu.begin(MPU6050_ADDRESS, &Wire);
+  mpuFound = startMpu();
   if (mpuFound) {
-    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
-    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
     startGestureSampling();
   } else {
     Serial.println("MPU6050 not found. The menu will not move until it is connected.");
