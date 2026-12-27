@@ -10,7 +10,7 @@
 
 | Week | Tier | Hours logged | Entries |
 | --- | --- | --- | --- |
-| Week 1 | Tier 1 | 22.5h | 5 |
+| Week 1 | Tier 1 | 23.5h | 5 |
 
 ## Contents
 
@@ -154,7 +154,7 @@ I'm really happy with how this turned out. I have yet to test it to see if it ac
 
 ### 2026-12-27: I turned on my Starbie for the first time, and the screen worked right away. However, none of my gestures were working. I used Claude to help me write some test sketches to figure out what was wrong.
 
-**2h**
+**3h**
 
 I turned on my Starbie for the first time, and the screen worked right away. However, none of my gestures were working. I used Claude to help me write some test sketches to figure out what was wrong.
 
