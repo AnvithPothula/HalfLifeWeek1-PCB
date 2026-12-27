@@ -170,7 +170,7 @@ The gesture test still couldn't find the sensor, though:
 
 There was also a problem in the code, since my MPU6050 is actually a lookalike chip with a different ID (0x70 instead of 0x68), which I fixed:
 
-![4_pet_while_still](https://halflife.hackclub-assets.com/sessions/7ME5CuFiz5X4u2KxuO278yO001rQ8Db2/235e6d02e4b5010ed8bfdc6005e10630ad182d505bb986c41232bd215ad40e5b.png)
+![4_sensor_id](https://halflife.hackclub-assets.com/sessions/7ME5CuFiz5X4u2KxuO278yO001rQ8Db2/18f0b958aafdde103a3dee24c7f006cec24192d76ff32e58550c22d25e44a8fe.png)
 
 Now, everything works, my first PCB project finished!!
 
